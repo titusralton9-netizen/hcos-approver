@@ -1,0 +1,68 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# HCOS-AUTH 3B-2 (phone, Termux): approve the gate's open request.
+# Signs the exact request bytes the gate stored with every factor the request names:
+#   ed25519 and mldsa65 with the keys in ~/.hcos, and android-p256 with the
+#   fingerprint-locked hardware key inside the HCOS Approver app.
+set -euo pipefail
+GATE="hcos@hcos-gate"
+KEYDIR="$HOME/.hcos"
+ED_KEY="$KEYDIR/approver-ed25519"
+ML_KEY="$KEYDIR/approver-mldsa65.key"
+umask 077
+W=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/happrove.XXXXXX")
+trap 'rm -rf "$W"' EXIT
+
+if ! ssh "$GATE" /usr/local/bin/hpending > "$W/request"; then
+  echo "No open approval request on the gate."; exit 3
+fi
+head -1 "$W/request" | grep -qx 'HCOS-APPROVAL-REQUEST v1' || { echo "Unexpected request format. Nothing signed."; exit 2; }
+NONCE=$(sed -n 's/^nonce: \([0-9a-f]\{32\}\)$/\1/p' "$W/request")
+[ -n "$NONCE" ] || { echo "No valid nonce in the request. Nothing signed."; exit 2; }
+H=$(sha256sum "$W/request" | cut -c1-8)
+CODE=$(printf '%06d' $(( 16#$H % 1000000 )))
+
+echo "================ APPROVAL REQUEST ================"
+cat "$W/request"
+echo "=================================================="
+read -r -p "Type the MATCH CODE shown on the gate: " TYPED
+TYPED=${TYPED// /}
+if [ "$TYPED" != "$CODE" ]; then
+  echo "Match code does NOT match this request. Nothing signed."; exit 4
+fi
+
+# Ed25519: through ssh-agent when one is running, otherwise straight from the key file.
+FP=$(ssh-keygen -lf "$ED_KEY.pub" | awk '{print $2}')
+set +e; ssh-add -l > "$W/agent" 2>/dev/null; AG=$?; set -e
+if [ "$AG" -eq 2 ]; then
+  SIGNKEY="$ED_KEY"
+else
+  grep -q "$FP" "$W/agent" || ssh-add -t 4h "$ED_KEY"
+  SIGNKEY="$ED_KEY.pub"
+fi
+ssh-keygen -Y sign -f "$SIGNKEY" -n hcos-approve "$W/request" 2>/dev/null
+openssl pkeyutl -sign -inkey "$ML_KEY" -rawin -in "$W/request" -out "$W/request.mldsa"
+
+ANDROID=""
+if grep -qE '^factors: (.*\+)?android-p256(\+.*)?$' "$W/request"; then
+  am start -n za.hcos.approver/.MainActivity --es mode approve \
+    --es request_b64 "$(base64 -w0 "$W/request")" > /dev/null
+  echo
+  echo "The HCOS Approver app is open. Check its match code is $CODE, tap"
+  echo "\"Approve with fingerprint\", touch the sensor, then come back here."
+  read -r -p "Long-press, Paste, Enter: " SIGLINE
+  set -- $SIGLINE
+  if [ "$#" -ne 4 ] || [ "$1 $2" != "HCOS-ANDROID-SIG v1" ] || [ "$3" != "$NONCE" ]; then
+    echo "That is not the app's signature for THIS request. Nothing sent."; exit 4
+  fi
+  printf '%s' "$4" | base64 -d > /dev/null 2>&1 || { echo "Signature is not valid base64. Nothing sent."; exit 4; }
+  ANDROID="$4"
+fi
+
+if [ -n "$ANDROID" ]; then
+  printf '{"v":1,"nonce":"%s","ed25519_b64":"%s","mldsa65_b64":"%s","android_p256_b64":"%s"}' \
+    "$NONCE" "$(base64 -w0 "$W/request.sig")" "$(base64 -w0 "$W/request.mldsa")" "$ANDROID" > "$W/bundle"
+else
+  printf '{"v":1,"nonce":"%s","ed25519_b64":"%s","mldsa65_b64":"%s"}' \
+    "$NONCE" "$(base64 -w0 "$W/request.sig")" "$(base64 -w0 "$W/request.mldsa")" > "$W/bundle"
+fi
+ssh "$GATE" /usr/local/bin/hcos-submit-approval "$NONCE" < "$W/bundle"

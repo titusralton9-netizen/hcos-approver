@@ -1,0 +1,29 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# HCOS-AUTH 3B-2 (phone, Termux): enrol the HCOS Approver app's hardware key with the gate.
+# Run AFTER "/root/enrol-android.sh start" on the gate. Nothing secret leaves the phone:
+# the block holds the public key and Google's attestation certificates only.
+set -euo pipefail
+GATE="hcos@hcos-gate"
+umask 077
+W=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/hcos-enrol.XXXXXX")
+trap 'rm -rf "$W"' EXIT
+
+CH=$(ssh "$GATE" cat /home/hcos/hcos-enrol/android-challenge | tr -d '\r\n')
+[[ "$CH" =~ ^[0-9a-f]{64}$ ]] || { echo "No valid challenge on the gate. Run /root/enrol-android.sh start there first."; exit 2; }
+echo "Gate challenge: $CH"
+am start -n za.hcos.approver/.MainActivity --es mode enrol --es challenge "$CH" > /dev/null
+echo
+echo "The HCOS Approver app is open. Tap \"Create hardware key\"."
+echo "When it says Enrolled, come back here, long-press, Paste, and press Enter."
+: > "$W/block"
+while IFS= read -r line; do
+  line=${line%$'\r'}
+  printf '%s\n' "$line" >> "$W/block"
+  [ "$line" = end ] && break
+done
+head -1 "$W/block" | grep -qx 'HCOS-ANDROID-ENROL v1' || { echo "That is not the app's enrolment block. Nothing sent."; exit 3; }
+grep -qx "challenge: $CH" "$W/block" || { echo "The block is for a different challenge. Nothing sent."; exit 3; }
+ssh "$GATE" 'cat > /home/hcos/hcos-enrol/android-enrol.txt' < "$W/block"
+echo
+echo "Sent $(grep -c 'BEGIN CERTIFICATE' "$W/block") certificates and the public key to the gate."
+echo "Next, on the gate as root:  /root/enrol-android.sh finish"
