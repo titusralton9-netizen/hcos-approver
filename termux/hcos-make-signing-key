@@ -1,0 +1,16 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# HCOS-AUTH 3B (phone, Termux): create the APK signing key ON YOUR PHONE and store it as
+# GitHub secrets of hcos-approver. Claude never sees or holds this key.
+set -euo pipefail
+umask 077
+D="$HOME/.hcos/apk-signing"
+[ -e "$D/release.p12" ] && { echo "A signing key already exists in $D. Refusing to overwrite."; exit 1; }
+mkdir -p "$D"; chmod 700 "$D"; cd "$D"
+openssl req -x509 -newkey rsa:3072 -nodes -keyout key.pem -out cert.pem -days 10000 \
+  -subj "/CN=HCOS Approver/O=Ralton Titus"
+echo "Choose an export password for the signing key (lowercase words are fine)."
+openssl pkcs12 -export -inkey key.pem -in cert.pem -name hcos -out release.p12
+shred -u key.pem
+echo
+echo "== Signing certificate SHA-256 (the APK built on GitHub must show this) =="
+openssl x509 -in cert.pem -noout -fingerprint -sha256

@@ -1,0 +1,64 @@
+# Builds the HCOS Approver APK in the owner's GitHub account.
+# Manual only: it runs when you press "Run workflow" (Actions tab), never on a push.
+# The release signing key exists only as this repo's secrets, which only the owner sets.
+name: build-apk
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Decode signing key
+        env:
+          HCOS_KEYSTORE_B64: ${{ secrets.HCOS_KEYSTORE_B64 }}
+        run: |
+          test -n "$HCOS_KEYSTORE_B64" || { echo "Secret HCOS_KEYSTORE_B64 is not set"; exit 1; }
+          echo "$HCOS_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+
+      - name: Build signed release APK
+        env:
+          HCOS_KEYSTORE_FILE: ${{ runner.temp }}/release.p12
+          HCOS_KEYSTORE_PASSWORD: ${{ secrets.HCOS_KEYSTORE_PASSWORD }}
+          HCOS_KEY_ALIAS: ${{ secrets.HCOS_KEY_ALIAS }}
+        run: gradle --no-daemon :app:assembleRelease
+
+      - name: Fingerprints
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          sha256sum "$APK" | tee apk.sha256
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | tee apk-cert.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hcos-approver-apk
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            apk.sha256
+            apk-cert.txt
+          retention-days: 14
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.p12"
