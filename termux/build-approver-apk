@@ -5,18 +5,20 @@ set -euo pipefail
 REPO="$HOME/hcos-approver"
 SRC="$REPO/phone-build"
 SDK_JAR="$HOME/.hcos/sdk/android.jar"
+AAPT_JAR="$HOME/.hcos/sdk/android-32.jar"   # see setup-approver-build: aapt2 13.x cannot read API 35
 KS="$HOME/.hcos/apk-signing/release.p12"
 OUT="$HOME/.hcos/build"
 
 for t in java javac aapt2 d8 apksigner python3; do command -v "$t" >/dev/null || { echo "missing tool: $t (run setup-approver-build)"; exit 1; }; done
 [ -s "$SDK_JAR" ] || { echo "missing $SDK_JAR (run setup-approver-build)"; exit 1; }
+[ -s "$AAPT_JAR" ] || { echo "missing $AAPT_JAR (run setup-approver-build again)"; exit 1; }
 [ -s "$KS" ] || { echo "missing $KS (run hcos-make-signing-key)"; exit 1; }
 
 rm -rf "$OUT"; mkdir -p "$OUT/classes"; chmod 700 "$OUT"
 echo "== source: $(git -C "$REPO" log --oneline -1)"
 
 echo "== 1. resources and manifest"
-aapt2 link -o "$OUT/base.apk" --manifest "$SRC/AndroidManifest.xml" -I "$SDK_JAR" \
+aapt2 link -o "$OUT/base.apk" --manifest "$SRC/AndroidManifest.xml" -I "$AAPT_JAR" \
   --min-sdk-version 30 --target-sdk-version 35 --version-code 1 --version-name 0.1.0
 
 echo "== 2. compile"

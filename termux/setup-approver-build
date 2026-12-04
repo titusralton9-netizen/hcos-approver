@@ -27,5 +27,32 @@ PY
   rm -f "$PLATFORM_ZIP"
 fi
 ls -l android.jar
+
+# Termux's aapt2 (13.x) cannot read the API 35 resource table, which uses a newer compact
+# format ("failed to load include path"). aapt2 only needs the framework's resource IDs
+# (themes, attributes), so it links against API 32's android.jar; javac and d8 still use 35.
+# Size and SHA-1 are read from Google's repository index, over HTTPS from dl.google.com.
+if [ ! -s android-32.jar ]; then
+  Z=platform-32_r01.zip
+  read -r WANT_SIZE WANT_SHA1 < <(curl -fsS https://dl.google.com/android/repository/repository2-3.xml | python3 -c '
+import sys, re
+x = sys.stdin.read()
+m = re.search(r"<size>(\d+)</size>\s*<checksum type=\"sha1\">([0-9a-f]{40})</checksum>\s*<url>platform-32_r01\.zip</url>", x)
+print(m.group(1), m.group(2))')
+  echo "index says: $Z size=$WANT_SIZE sha1=$WANT_SHA1"
+  curl -fL --retry 3 -o "$Z" "https://dl.google.com/android/repository/$Z"
+  [ "$(stat -c %s "$Z")" = "$WANT_SIZE" ] || { echo "ABORT: size mismatch"; exit 1; }
+  echo "$WANT_SHA1  $Z" | sha1sum -c -
+  python3 - "$Z" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = [n for n in z.namelist() if n.endswith("/android.jar")]
+assert len(names) == 1, names
+open("android-32.jar", "wb").write(z.read(names[0]))
+print("extracted", names[0], "as android-32.jar")
+PY
+  rm -f "$Z"
+fi
+ls -l android-32.jar
 for t in java javac aapt2 d8 apksigner python3; do command -v "$t" >/dev/null || { echo "missing $t"; exit 1; }; done
 echo "SETUP_OK"
