@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="za.hcos.approver">
+
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
+    <application
+        android:allowBackup="false"
+        android:label="HCOS Approver"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <!-- Exported so Termux (happrove) can open it with `am start`. It only DISPLAYS a
+             request and signs it after a fingerprint; the gate accepts the signature only over
+             the request it stored itself. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
