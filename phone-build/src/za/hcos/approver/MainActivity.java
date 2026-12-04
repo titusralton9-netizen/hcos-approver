@@ -110,7 +110,9 @@ public class MainActivity extends Activity {
         box.setHintTextColor(Color.GRAY);
         box.setTypeface(Typeface.MONOSPACE);
         body.addView(box);
-        button("Enrol with this challenge", () -> showEnrol(box.getText().toString().trim()));
+        button("Enrol with this challenge", new Action() {
+            public void run() throws Exception { showEnrol(box.getText().toString().trim()); }
+        });
     }
 
     // ------------------------------------------------------------------ enrolment
@@ -131,12 +133,16 @@ public class MainActivity extends Activity {
         }
         if (keyStore().containsAlias(ALIAS)) {
             line("A hardware key already exists. Re-enrolment is deliberate: delete it first.", WARN, 16);
-            button("Delete the existing key", this::confirmDelete);
+            button("Delete the existing key", new Action() {
+                public void run() { confirmDelete(); }
+            });
             return;
         }
         line("This creates a P-256 key inside the phone's secure hardware. It will sign only after "
                 + "your fingerprint, every time, and can never be exported.", GREEN, 16);
-        button("Create hardware key", () -> enrol(challenge));
+        button("Create hardware key", new Action() {
+            public void run() throws Exception { enrol(challenge); }
+        });
     }
 
     private void enrol(byte[] challenge) throws Exception {
@@ -196,9 +202,11 @@ public class MainActivity extends Activity {
         body.removeAllViews();
         title("Delete hardware key?");
         line("The gate will reject every approval from this phone until a new key is enrolled on the gate as root.", WARN, 16);
-        button("Yes, delete it", () -> {
-            keyStore().deleteEntry(ALIAS);
-            route(new Intent());
+        button("Yes, delete it", new Action() {
+            public void run() throws Exception {
+                keyStore().deleteEntry(ALIAS);
+                route(new Intent());
+            }
         });
     }
 
@@ -234,7 +242,10 @@ public class MainActivity extends Activity {
         line("It must equal the code the gate shows.", GREEN, 16);
         mono(text);
         final byte[] r = req;
-        button("Approve with fingerprint", () -> signWithFingerprint(r, runName, nonce, code));
+        final String fRun = runName, fNonce = nonce, fCode = code;
+        button("Approve with fingerprint", new Action() {
+            public void run() throws Exception { signWithFingerprint(r, fRun, fNonce, fCode); }
+        });
     }
 
     private void signWithFingerprint(final byte[] req, final String runName, final String nonce,
@@ -251,7 +262,11 @@ public class MainActivity extends Activity {
                 .setTitle("Approve " + runName)
                 .setSubtitle("Match code " + code.substring(0, 3) + " " + code.substring(3))
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                .setNegativeButton("Cancel", main, (d, w) -> line("Cancelled. Nothing was signed.", WARN, 16))
+                .setNegativeButton("Cancel", main, new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        line("Cancelled. Nothing was signed.", WARN, 16);
+                    }
+                })
                 .build();
         prompt.authenticate(new BiometricPrompt.CryptoObject(sig), new CancellationSignal(), main,
                 new BiometricPrompt.AuthenticationCallback() {
@@ -378,18 +393,20 @@ public class MainActivity extends Activity {
         body.addView(v);
     }
 
-    private void button(String t, Action onClick) {
+    private void button(String t, final Action onClick) {
         Button b = new Button(this);
         b.setText(t);
         b.setAllCaps(false);
         b.setTextColor(Color.BLACK);
         b.setBackgroundColor(GREEN);
         b.setMinHeight(dp(52));
-        b.setOnClickListener(v -> {
-            try {
-                onClick.run();
-            } catch (Exception e) {
-                line("Error: " + e, BAD, 15);
+        b.setOnClickListener(new android.view.View.OnClickListener() {
+            public void onClick(android.view.View v) {
+                try {
+                    onClick.run();
+                } catch (Exception e) {
+                    line("Error: " + e, BAD, 15);
+                }
             }
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
