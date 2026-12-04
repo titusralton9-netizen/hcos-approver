@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -18,6 +19,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.security.keystore.StrongBoxUnavailableException;
 import android.util.Base64;
+import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -50,8 +52,13 @@ import java.util.regex.Pattern;
  *   am start -n za.hcos.approver/.MainActivity --es mode enrol   --es challenge 64HEX
  *
  * Output goes to the clipboard as one block the Termux scripts recognise.
+ *
+ * Deliberately no lambdas, anonymous classes or inner classes: Termux's d8 (R8 3.3) crashes on
+ * the MethodParameters attribute that JDK 21 javac writes for inner-class constructors. Buttons
+ * carry an action number and land in onClick below; the biometric callback is its own top-level
+ * class, AuthCallback.
  */
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements View.OnClickListener, DialogInterface.OnClickListener {
 
     private static final String ALIAS = "hcos-approver-hw";
     private static final String REQUEST_HEADER = "HCOS-APPROVAL-REQUEST v1";
@@ -63,7 +70,19 @@ public class MainActivity extends Activity {
     private static final int WARN = Color.rgb(0xff, 0xd3, 0x6b);
     private static final int BAD = Color.rgb(0xff, 0x8a, 0x7a);
 
+    private static final int ACT_ENROL_FROM_BOX = 1;
+    private static final int ACT_ASK_DELETE = 2;
+    private static final int ACT_CREATE_KEY = 3;
+    private static final int ACT_YES_DELETE = 4;
+    private static final int ACT_APPROVE = 5;
+
     private LinearLayout body;
+
+    // State the buttons act on. Each screen sets what it needs before drawing its button.
+    private EditText challengeBox;
+    private byte[] pendingChallenge;
+    private byte[] pendingRequest;
+    private String pendingRun, pendingNonce, pendingCode;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -104,15 +123,13 @@ public class MainActivity extends Activity {
         line(keyStatus(), GREEN, 16);
         line("Approvals start from Termux with happrove. Enrolment starts from the gate's "
                 + "enrolment step, which gives you a challenge.", GREEN, 16);
-        final EditText box = new EditText(this);
-        box.setHint("enrolment challenge (64 hex)");
-        box.setTextColor(BRIGHT);
-        box.setHintTextColor(Color.GRAY);
-        box.setTypeface(Typeface.MONOSPACE);
-        body.addView(box);
-        button("Enrol with this challenge", new Action() {
-            public void run() throws Exception { showEnrol(box.getText().toString().trim()); }
-        });
+        challengeBox = new EditText(this);
+        challengeBox.setHint("enrolment challenge (64 hex)");
+        challengeBox.setTextColor(BRIGHT);
+        challengeBox.setHintTextColor(Color.GRAY);
+        challengeBox.setTypeface(Typeface.MONOSPACE);
+        body.addView(challengeBox);
+        button("Enrol with this challenge", ACT_ENROL_FROM_BOX);
     }
 
     // ------------------------------------------------------------------ enrolment
@@ -124,7 +141,7 @@ public class MainActivity extends Activity {
             line("Refused: the challenge must be 64 lowercase hex characters.", BAD, 16);
             return;
         }
-        final byte[] challenge = hexToBytes(challengeHex);
+        byte[] challenge = hexToBytes(challengeHex);
         BiometricManager bm = getSystemService(BiometricManager.class);
         if (bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 != BiometricManager.BIOMETRIC_SUCCESS) {
@@ -133,16 +150,13 @@ public class MainActivity extends Activity {
         }
         if (keyStore().containsAlias(ALIAS)) {
             line("A hardware key already exists. Re-enrolment is deliberate: delete it first.", WARN, 16);
-            button("Delete the existing key", new Action() {
-                public void run() { confirmDelete(); }
-            });
+            button("Delete the existing key", ACT_ASK_DELETE);
             return;
         }
         line("This creates a P-256 key inside the phone's secure hardware. It will sign only after "
                 + "your fingerprint, every time, and can never be exported.", GREEN, 16);
-        button("Create hardware key", new Action() {
-            public void run() throws Exception { enrol(challenge); }
-        });
+        pendingChallenge = challenge;
+        button("Create hardware key", ACT_CREATE_KEY);
     }
 
     private void enrol(byte[] challenge) throws Exception {
@@ -202,12 +216,7 @@ public class MainActivity extends Activity {
         body.removeAllViews();
         title("Delete hardware key?");
         line("The gate will reject every approval from this phone until a new key is enrolled on the gate as root.", WARN, 16);
-        button("Yes, delete it", new Action() {
-            public void run() throws Exception {
-                keyStore().deleteEntry(ALIAS);
-                route(new Intent());
-            }
-        });
+        button("Yes, delete it", ACT_YES_DELETE);
     }
 
     // ------------------------------------------------------------------ approval
@@ -241,16 +250,16 @@ public class MainActivity extends Activity {
         line("MATCH CODE  " + code.substring(0, 3) + " " + code.substring(3), BRIGHT, 26);
         line("It must equal the code the gate shows.", GREEN, 16);
         mono(text);
-        final byte[] r = req;
-        final String fRun = runName, fNonce = nonce, fCode = code;
-        button("Approve with fingerprint", new Action() {
-            public void run() throws Exception { signWithFingerprint(r, fRun, fNonce, fCode); }
-        });
+        pendingRequest = req;
+        pendingRun = runName;
+        pendingNonce = nonce;
+        pendingCode = code;
+        button("Approve with fingerprint", ACT_APPROVE);
     }
 
-    private void signWithFingerprint(final byte[] req, final String runName, final String nonce,
-                                     final String code) throws Exception {
-        final Signature sig = Signature.getInstance("SHA256withECDSA");
+    private void signWithFingerprint() throws Exception {
+        String runName = pendingRun, code = pendingCode;
+        Signature sig = Signature.getInstance("SHA256withECDSA");
         try {
             sig.initSign((PrivateKey) keyStore().getKey(ALIAS, null));
         } catch (KeyPermanentlyInvalidatedException e) {
@@ -262,41 +271,72 @@ public class MainActivity extends Activity {
                 .setTitle("Approve " + runName)
                 .setSubtitle("Match code " + code.substring(0, 3) + " " + code.substring(3))
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                .setNegativeButton("Cancel", main, new android.content.DialogInterface.OnClickListener() {
-                    public void onClick(android.content.DialogInterface d, int w) {
-                        line("Cancelled. Nothing was signed.", WARN, 16);
-                    }
-                })
+                .setNegativeButton("Cancel", main, this)
                 .build();
         prompt.authenticate(new BiometricPrompt.CryptoObject(sig), new CancellationSignal(), main,
-                new BiometricPrompt.AuthenticationCallback() {
-                    @Override
-                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
-                        try {
-                            Signature s = result.getCryptoObject().getSignature();
-                            s.update(req);
-                            byte[] der = s.sign();
-                            copy("HCOS approval", SIG_PREFIX + " " + nonce + " "
-                                    + Base64.encodeToString(der, Base64.NO_WRAP));
-                            body.removeAllViews();
-                            title("Signed");
-                            line(runName + " approved with your fingerprint (match " + code + ").", BRIGHT, 16);
-                            line("The signature is on the clipboard. Go back to Termux and paste it at the prompt.", GREEN, 16);
-                        } catch (Exception e) {
-                            line("Error while signing: " + e, BAD, 15);
-                        }
-                    }
+                new AuthCallback(this));
+    }
 
-                    @Override
-                    public void onAuthenticationError(int errorCode, CharSequence errString) {
-                        line("Not signed: " + errString, WARN, 16);
-                    }
-                });
+    /** Called by AuthCallback once the fingerprint unlocked the key for this one signature. */
+    void onFingerprintOk(BiometricPrompt.AuthenticationResult result) {
+        try {
+            Signature s = result.getCryptoObject().getSignature();
+            s.update(pendingRequest);
+            byte[] der = s.sign();
+            copy("HCOS approval", SIG_PREFIX + " " + pendingNonce + " "
+                    + Base64.encodeToString(der, Base64.NO_WRAP));
+            body.removeAllViews();
+            title("Signed");
+            line(pendingRun + " approved with your fingerprint (match " + pendingCode + ").", BRIGHT, 16);
+            line("The signature is on the clipboard. Go back to Termux and paste it at the prompt.", GREEN, 16);
+        } catch (Exception e) {
+            line("Error while signing: " + e, BAD, 15);
+        }
+    }
+
+    /** Called by AuthCallback when the prompt ends without a signature. */
+    void onFingerprintError(CharSequence errString) {
+        line("Not signed: " + errString, WARN, 16);
+    }
+
+    // ------------------------------------------------------------------ buttons
+
+    /** Every button lands here, keyed by the action number stored in its tag. */
+    @Override
+    public void onClick(View v) {
+        try {
+            switch ((Integer) v.getTag()) {
+                case ACT_ENROL_FROM_BOX:
+                    showEnrol(challengeBox.getText().toString().trim());
+                    break;
+                case ACT_ASK_DELETE:
+                    confirmDelete();
+                    break;
+                case ACT_CREATE_KEY:
+                    enrol(pendingChallenge);
+                    break;
+                case ACT_YES_DELETE:
+                    keyStore().deleteEntry(ALIAS);
+                    route(new Intent());
+                    break;
+                case ACT_APPROVE:
+                    signWithFingerprint();
+                    break;
+                default:
+                    line("Error: unknown button", BAD, 15);
+            }
+        } catch (Exception e) {
+            line("Error: " + e, BAD, 15);
+        }
+    }
+
+    /** The biometric prompt's Cancel button. */
+    @Override
+    public void onClick(DialogInterface d, int which) {
+        line("Cancelled. Nothing was signed.", WARN, 16);
     }
 
     // ------------------------------------------------------------------ helpers
-
-    private interface Action { void run() throws Exception; }
 
     private KeyStore keyStore() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
@@ -393,22 +433,15 @@ public class MainActivity extends Activity {
         body.addView(v);
     }
 
-    private void button(String t, final Action onClick) {
+    private void button(String t, int action) {
         Button b = new Button(this);
         b.setText(t);
         b.setAllCaps(false);
         b.setTextColor(Color.BLACK);
         b.setBackgroundColor(GREEN);
         b.setMinHeight(dp(52));
-        b.setOnClickListener(new android.view.View.OnClickListener() {
-            public void onClick(android.view.View v) {
-                try {
-                    onClick.run();
-                } catch (Exception e) {
-                    line("Error: " + e, BAD, 15);
-                }
-            }
-        });
+        b.setTag(action);
+        b.setOnClickListener(this);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(14);

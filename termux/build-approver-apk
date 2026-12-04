@@ -24,6 +24,11 @@ aapt2 link -o "$OUT/base.apk" --manifest "$SRC/AndroidManifest.xml" -I "$AAPT_JA
 echo "== 2. compile"
 javac -nowarn -Xlint:-options -source 8 -target 8 -bootclasspath "$SDK_JAR" -d "$OUT/classes" \
   $(find "$SRC/src" -name '*.java')
+# Termux's d8 (R8 3.3) crashes on the MethodParameters attribute that JDK 21 javac writes for
+# inner/anonymous class constructors. The source avoids them; stop here if one slips back in.
+if grep -rl --include='*.class' MethodParameters "$OUT/classes"; then
+  echo "STOP: the classes above carry MethodParameters (an inner or anonymous class); d8 would crash."; exit 1
+fi
 
 echo "== 3. dex"
 d8 --release --min-api 30 --lib "$SDK_JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
