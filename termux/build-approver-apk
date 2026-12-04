@@ -1,0 +1,67 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# HCOS-AUTH 3B (phone, Termux): build and sign HCOS Approver on THIS phone, with YOUR key.
+# No Gradle, no GitHub Actions, no network. Run setup-approver-build once first.
+set -euo pipefail
+REPO="$HOME/hcos-approver"
+SRC="$REPO/phone-build"
+SDK_JAR="$HOME/.hcos/sdk/android.jar"
+KS="$HOME/.hcos/apk-signing/release.p12"
+OUT="$HOME/.hcos/build"
+
+for t in java javac aapt2 d8 apksigner python3; do command -v "$t" >/dev/null || { echo "missing tool: $t (run setup-approver-build)"; exit 1; }; done
+[ -s "$SDK_JAR" ] || { echo "missing $SDK_JAR (run setup-approver-build)"; exit 1; }
+[ -s "$KS" ] || { echo "missing $KS (run hcos-make-signing-key)"; exit 1; }
+
+rm -rf "$OUT"; mkdir -p "$OUT/classes"; chmod 700 "$OUT"
+echo "== source: $(git -C "$REPO" log --oneline -1)"
+
+echo "== 1. resources and manifest"
+aapt2 link -o "$OUT/base.apk" --manifest "$SRC/AndroidManifest.xml" -I "$SDK_JAR" \
+  --min-sdk-version 30 --target-sdk-version 35 --version-code 1 --version-name 0.1.0
+
+echo "== 2. compile"
+javac -nowarn -Xlint:-options -source 8 -target 8 -bootclasspath "$SDK_JAR" -d "$OUT/classes" \
+  $(find "$SRC/src" -name '*.java')
+
+echo "== 3. dex"
+d8 --release --min-api 30 --lib "$SDK_JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
+
+echo "== 4. assemble and align (Android 11+ needs uncompressed entries 4-byte aligned)"
+python3 - "$OUT/base.apk" "$OUT/classes.dex" "$OUT/aligned.apk" <<'PY'
+import struct, sys, zipfile
+base, dex, out = sys.argv[1:4]
+src = zipfile.ZipFile(base)
+entries = [(i, src.read(i.filename)) for i in src.infolist()]
+d = zipfile.ZipInfo("classes.dex", date_time=(1981, 1, 1, 0, 0, 0))
+d.compress_type = zipfile.ZIP_DEFLATED
+entries.append((d, open(dex, "rb").read()))
+with open(out, "wb") as fh, zipfile.ZipFile(fh, "w") as z:
+    for info, data in entries:
+        n = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+        n.compress_type = info.compress_type
+        n.external_attr = info.external_attr
+        if n.compress_type == zipfile.ZIP_STORED:
+            align = 4096 if n.filename.endswith(".so") else 4
+            base_off = fh.tell() + 30 + len(n.filename.encode())
+            pad = 6
+            while (base_off + pad) % align:
+                pad += 1
+            # Android alignment extra field (0xD935), as written by zipalign.
+            n.extra = struct.pack("<HHH", 0xD935, pad - 4, align) + b"\0" * (pad - 6)
+        z.writestr(n, data)
+chk = zipfile.ZipFile(out)
+with open(out, "rb") as fh:
+    for i in chk.infolist():
+        if i.compress_type == zipfile.ZIP_STORED:
+            fh.seek(i.header_offset + 26)
+            nl, el = struct.unpack("<HH", fh.read(4))
+            off = i.header_offset + 30 + nl + el
+            assert off % 4 == 0, (i.filename, off)
+print("aligned:", [i.filename for i in chk.infolist()])
+PY
+
+echo "== 5. sign with YOUR key (asks for the export password)"
+apksigner sign --ks "$KS" --ks-type PKCS12 --ks-key-alias hcos --out "$OUT/hcos-approver.apk" "$OUT/aligned.apk"
+apksigner verify --verbose --print-certs "$OUT/hcos-approver.apk" | grep -E 'Verified using|SHA-256'
+sha256sum "$OUT/hcos-approver.apk"
+echo "BUILD_OK: $OUT/hcos-approver.apk"

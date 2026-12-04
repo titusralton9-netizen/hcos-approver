@@ -1,0 +1,31 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# HCOS-AUTH 3B (phone, Termux): one-time setup for building HCOS Approver on this phone.
+# Installs the build tools and fetches Android's official android.jar (API 35) from Google,
+# verified against the size and SHA-1 published in Google's own repository index.
+set -euo pipefail
+PLATFORM_ZIP="platform-35_r02.zip"
+PLATFORM_URL="https://dl.google.com/android/repository/$PLATFORM_ZIP"
+PLATFORM_SIZE="64273788"
+PLATFORM_SHA1="0bb560a90a7a2cbd0dd8348224d518b638fe7949"
+SDK="$HOME/.hcos/sdk"
+
+pkg install -y openjdk-21 aapt2 d8 apksigner python
+mkdir -p "$SDK"; chmod 700 "$HOME/.hcos" "$SDK"
+cd "$SDK"
+if [ ! -s android.jar ]; then
+  curl -fL --retry 3 -o "$PLATFORM_ZIP" "$PLATFORM_URL"
+  [ "$(stat -c %s "$PLATFORM_ZIP")" = "$PLATFORM_SIZE" ] || { echo "ABORT: size mismatch"; exit 1; }
+  echo "$PLATFORM_SHA1  $PLATFORM_ZIP" | sha1sum -c -
+  python3 - "$PLATFORM_ZIP" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = [n for n in z.namelist() if n.endswith("/android.jar")]
+assert len(names) == 1, names
+open("android.jar", "wb").write(z.read(names[0]))
+print("extracted", names[0])
+PY
+  rm -f "$PLATFORM_ZIP"
+fi
+ls -l android.jar
+for t in java javac aapt2 d8 apksigner python3; do command -v "$t" >/dev/null || { echo "missing $t"; exit 1; }; done
+echo "SETUP_OK"
