@@ -1,0 +1,5 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# HCOS-AUTH phase 6 (phone): KILL SWITCH. Freezes the gate at once: no run, approval or push
+# until root on the gate runs "hcos-root unfreeze". Safe to use any time; it can't start anything.
+#   hkill [reason words]
+exec ssh hcos@hcos-gate /usr/local/bin/hfreeze from-phone "$@"

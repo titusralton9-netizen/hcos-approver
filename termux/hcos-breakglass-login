@@ -1,0 +1,70 @@
+#!/data/data/com.termux/files/usr/bin/python3
+# HCOS-AUTH phase 6 (phone, Termux): rebuild the gate's break-glass SSH login from the paper copy.
+# Use on a NEW phone after the old one is lost: type the LOGIN line exactly as written.
+# Writes ~/.ssh/id_hcos_breakglass; then:  ssh -i ~/.ssh/id_hcos_breakglass hcos@<gate>
+import base64
+import getpass
+import hashlib
+import hmac
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ED_PKCS8 = bytes.fromhex("302e020100300506032b657004220420")
+OUT = os.path.expanduser("~/.ssh/id_hcos_breakglass")
+
+
+def check_code(label, seed):
+    return hashlib.sha256(b"HCOS-PAPER v1 " + label.encode() + b" " + seed).hexdigest()[:4]
+
+
+def parse_line(text):
+    toks = [t for t in text.split() if re.fullmatch(r"[0-9a-fA-F]+", t)]
+    h = "".join(toks).lower()
+    if len(h) != 68:
+        sys.exit("The LOGIN line must hold 64 hex digits plus the 4-digit check (found %d). Nothing written." % len(h))
+    seed = bytes.fromhex(h[:64])
+    if check_code("LOGIN", seed) != h[64:]:
+        sys.exit("Check code does not match: a digit is mistyped. Nothing written.")
+    return seed
+
+
+def s(b):
+    return len(b).to_bytes(4, "big") + b
+
+
+def main():
+    if os.path.exists(OUT):
+        sys.exit("%s already exists; remove it first if you mean to rebuild it." % OUT)
+    seed = parse_line(getpass.getpass("Type the LOGIN line from paper (hidden): "))
+    priv = hmac.new(seed, b"HCOS-LOGIN v1 ssh-ed25519", hashlib.sha256).digest()
+    with tempfile.TemporaryDirectory() as td:
+        k = os.path.join(td, "k.der")
+        with open(k, "wb") as f:
+            f.write(ED_PKCS8 + priv)
+        pub = subprocess.run(["openssl", "pkey", "-inform", "DER", "-in", k, "-pubout", "-outform", "DER"],
+                             capture_output=True, check=True).stdout[-32:]
+    comment = b"hcos-breakglass"
+    pub_blob = s(b"ssh-ed25519") + s(pub)
+    check = os.urandom(4)
+    body = check + check + s(b"ssh-ed25519") + s(pub) + s(priv + pub) + s(comment)
+    body += bytes(range(1, 1 + (-len(body)) % 8))
+    blob = b"openssh-key-v1\0" + s(b"none") + s(b"none") + s(b"") + (1).to_bytes(4, "big") + s(pub_blob) + s(body)
+    b64 = base64.b64encode(blob).decode()
+    pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "\n".join(b64[i:i + 70] for i in range(0, len(b64), 70)) \
+          + "\n-----END OPENSSH PRIVATE KEY-----\n"
+    os.makedirs(os.path.dirname(OUT), mode=0o700, exist_ok=True)
+    fd = os.open(OUT, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(pem)
+    with open(OUT + ".pub", "w") as f:
+        f.write("ssh-ed25519 %s hcos-breakglass\n" % base64.b64encode(pub_blob).decode())
+    print("Break-glass login rebuilt: %s" % OUT)
+    subprocess.run(["ssh-keygen", "-lf", OUT + ".pub"])
+    print("Log in with:  ssh -i %s hcos@<gate address>   (home LAN or Tailscale)" % OUT)
+
+
+if __name__ == "__main__":
+    main()
