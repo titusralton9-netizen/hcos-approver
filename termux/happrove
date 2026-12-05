@@ -1,8 +1,11 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# HCOS-AUTH 3B-2 (phone, Termux): approve the gate's open request.
+# HCOS-AUTH phase 7 (phone, Termux): approve the gate's open request.
 # Signs the exact request bytes the gate stored with every factor the request names:
 #   ed25519 and mldsa65 with the keys in ~/.hcos, and android-p256 with the
 #   fingerprint-locked hardware key inside the HCOS Approver app.
+# Phase 7: the request's "log: N HEAD" line is checked with hlogcheck BEFORE anything is
+#   signed: the gate's audit log must continue from this phone's anchor up to exactly that
+#   head. The signatures then commit to it, so every approval anchors the log.
 set -euo pipefail
 GATE="hcos@hcos-gate"
 KEYDIR="$HOME/.hcos"
@@ -18,6 +21,12 @@ fi
 head -1 "$W/request" | grep -qx 'HCOS-APPROVAL-REQUEST v1' || { echo "Unexpected request format. Nothing signed."; exit 2; }
 NONCE=$(sed -n 's/^nonce: \([0-9a-f]\{32\}\)$/\1/p' "$W/request")
 [ -n "$NONCE" ] || { echo "No valid nonce in the request. Nothing signed."; exit 2; }
+[ "$(grep -c '^log: ' "$W/request")" -eq 1 ] || { echo "Request has no single log line (gate older than phase 7?). Nothing signed."; exit 2; }
+LOGPOS=$(sed -n 's/^log: \(0\|[1-9][0-9]\{0,8\}\) \([0-9a-f]\{64\}\)$/\1 \2/p' "$W/request")
+[ -n "$LOGPOS" ] || { echo "Malformed log line in the request. Nothing signed."; exit 2; }
+command -v hlogcheck > /dev/null || { echo "hlogcheck is not installed. Nothing signed."; exit 2; }
+set +e; hlogcheck --upto $LOGPOS; LRC=$?; set -e
+[ "$LRC" -eq 0 ] || { echo "Gate log check failed (code $LRC). Nothing signed."; exit "$LRC"; }
 H=$(sha256sum "$W/request" | cut -c1-8)
 CODE=$(printf '%06d' $(( 16#$H % 1000000 )))
 

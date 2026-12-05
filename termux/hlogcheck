@@ -1,0 +1,95 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# HCOS-AUTH phase 7 (phone, Termux): check that the gate's audit log still continues from the
+# anchor this phone holds, then move the anchor forward.
+#   hlogcheck                 check up to the gate's current head (no approval involved)
+#   hlogcheck --upto N HEAD   check up to the head named in an approval request (used by happrove)
+# The phone fetches only the entries added since its anchor and recomputes the chain itself:
+#   H(i) = SHA256( E(i) || H(i-1) ), H(0) = 64 zeros. A rewritten, truncated or forked log
+#   cannot reach the stored anchor's head, and the check raises the alarm instead of signing.
+set -euo pipefail
+GATE="hcos@hcos-gate"
+KEYDIR="$HOME/.hcos"
+ANCHOR="$KEYDIR/log-anchor"
+HIST="$KEYDIR/log-anchors.history"
+GENESIS=0000000000000000000000000000000000000000000000000000000000000000
+NUM='^(0|[1-9][0-9]{0,8})$'
+HEX64='^[0-9a-f]{64}$'
+umask 077
+W=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/hlogcheck.XXXXXX")
+trap 'rm -rf "$W"' EXIT
+
+alarm() {
+  echo
+  echo "!!!!!!!!!!!!!!!!!!!! GATE LOG ALARM !!!!!!!!!!!!!!!!!!!!"
+  echo "$1"
+  echo "Do NOT approve anything. Freeze the gate now:  hkill"
+  echo "Your anchor is unchanged: $(cat "$ANCHOR" 2>/dev/null || echo none)"
+  echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+  exit 10
+}
+
+if [ "${1:-}" = "--upto" ]; then
+  [ "$#" -eq 3 ] || { echo "usage: hlogcheck [--upto N HEAD]"; exit 2; }
+  NEW_N=$2; NEW_H=$3
+else
+  [ "$#" -eq 0 ] || { echo "usage: hlogcheck [--upto N HEAD]"; exit 2; }
+  set +e; ssh -n "$GATE" /usr/local/bin/hcos-log-head > "$W/head" 2> "$W/err"; RC=$?; set -e
+  [ "$RC" -eq 7 ] && alarm "The gate reports its own audit log is BROKEN: $(cat "$W/err")"
+  [ "$RC" -eq 0 ] || { echo "Could not reach the gate's log ($(head -c 200 "$W/err")). Nothing changed."; exit 3; }
+  read -r NEW_N NEW_H < "$W/head" || true
+fi
+[[ "$NEW_N" =~ $NUM && "$NEW_H" =~ $HEX64 ]] || alarm "The gate sent a malformed log position: ${NEW_N:-?} ${NEW_H:-?}"
+
+FIRST=0
+if [ -f "$ANCHOR" ]; then
+  read -r OLD_N OLD_H < "$ANCHOR" || true
+  [[ "${OLD_N:-}" =~ $NUM && "${OLD_H:-}" =~ $HEX64 ]] || { echo "Your anchor file $ANCHOR is damaged. Fix or restore it first."; exit 2; }
+else
+  OLD_N=0; OLD_H=$GENESIS; FIRST=1
+fi
+
+if [ "$NEW_N" -lt "$OLD_N" ]; then
+  alarm "The gate's log has $NEW_N entries, but you anchored $OLD_N. Entries were DELETED."
+fi
+if [ "$NEW_N" -eq "$OLD_N" ]; then
+  [ "$NEW_H" = "$OLD_H" ] || alarm "Same length as your anchor ($OLD_N) but a different head. The log was REWRITTEN."
+  echo "LOG_OK: nothing new since your anchor at entry $OLD_N."
+  exit 0
+fi
+
+set +e; ssh -n "$GATE" /usr/local/bin/hcos-log-since "$OLD_N" "$NEW_N" > "$W/new" 2> "$W/err"; RC=$?; set -e
+[ "$RC" -eq 6 ] && alarm "The gate's log is shorter than the request claims: $(cat "$W/err")"
+[ "$RC" -eq 7 ] && alarm "The gate reports its own audit log is BROKEN: $(cat "$W/err")"
+[ "$RC" -eq 0 ] || { echo "Could not fetch the log ($(head -c 200 "$W/err")). Nothing changed."; exit 3; }
+GOT=$(wc -l < "$W/new")
+[ "$GOT" -eq $((NEW_N - OLD_N)) ] || alarm "Asked for $((NEW_N - OLD_N)) entries, the gate sent $GOT."
+
+[ "$FIRST" -eq 1 ] && echo "First check on this phone: re-hashing all $NEW_N entries from the very first (takes a while once)."
+prev=$OLD_H
+i=$OLD_N
+while IFS= read -r line; do
+  i=$((i + 1))
+  h=${line%% *}
+  e=${line#* }
+  [[ "$h" =~ $HEX64 && "$e" != "$line" ]] || alarm "Entry $i is malformed."
+  calc=$( { printf '%s' "$e"; printf "$(printf '%s' "$prev" | sed 's/../\\x&/g')"; } | sha256sum | cut -c1-64)
+  [ "$calc" = "$h" ] || alarm "Entry $i does not chain from the entry before it. History before it was REWRITTEN."
+  prev=$h
+done < "$W/new"
+[ "$prev" = "$NEW_H" ] || alarm "The entries do not lead to the head $NEW_H. The log was FORKED or REWRITTEN."
+
+echo "---- on the gate since your last anchor (entries $((OLD_N + 1))-$NEW_N) ----"
+cut -d' ' -f2- "$W/new" \
+  | sed -n 's/.*"event":"\([a-z-]*\)".*/\1/p; t; s/.*"cmd":"\([a-z-]*\)".*/\1/p' \
+  | sort | uniq -c | sort -rn | awk '{printf "  %5d  %s\n", $1, $2}'
+{ grep -E '"event":"(push|freeze|unfreeze|unfreeze-refused|refused|approval-rejected|out-refused)"' "$W/new" || true; } | tail -n 15 \
+  | while IFS= read -r line; do
+      f() { printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+      printf '  ! %s  %-17s %-10s %s\n' "$(f ts)" "$(f event)" "$(f run)" "$(f reason | cut -c1-60)"
+    done
+echo "------------------------------------------------------------------"
+
+printf '%s %s\n' "$NEW_N" "$NEW_H" > "$ANCHOR.tmp"
+mv "$ANCHOR.tmp" "$ANCHOR"
+printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$NEW_N" "$NEW_H" >> "$HIST"
+echo "LOG_OK: entries $((OLD_N + 1))-$NEW_N chain from your anchor. New anchor: entry $NEW_N, head ${NEW_H:0:16}..."
